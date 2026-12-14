@@ -136,8 +136,12 @@ final class FDBNetwork: Sendable {
     /// Selects the FoundationDB API version.
     ///
     /// - Parameter version: The API version to select.
-    /// - Throws: `FDBError` if the API version cannot be selected.
+    /// - Throws: `FDBError` if the API version cannot be selected, or is below 520.
+    ///   Earlier versions use the old versionstamp offset format, which the tuple layer does not support.
     private func selectAPIVersion(_ version: Int32) throws {
+        guard version >= 520 else {
+            throw FDBError(.apiVersionInvalid)
+        }
         let error = fdb_select_api_version_impl(version, FDB_API_VERSION)
         if error != 0 {
             throw FDBError(code: error)

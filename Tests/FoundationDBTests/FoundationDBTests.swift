@@ -1707,3 +1707,13 @@ struct FoundationDBTests {
         #expect(FDB.ConflictRangeType.write.rawValue == 1, "write should have value 1")
     }
 }
+
+@Test("initialize rejects API versions below 520")
+func initializeRejectsOldAPIVersion() {
+    let network = FDBNetwork()
+    for version in [0, 300, 519] {
+        let error = #expect(throws: FDBError.self) { try network.initialize(version: version) }
+        #expect(error?.code == FDBErrorCode.apiVersionInvalid.rawValue)
+    }
+    #expect(!network.isInitialized)
+}

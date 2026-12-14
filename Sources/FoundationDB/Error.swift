@@ -30,6 +30,7 @@ enum FDBErrorCode: Int32, CaseIterable {
     case tagThrottled = 1213
     case internalError = 2000
     case networkError = 2201
+    case apiVersionInvalid = 2203
     case clientError = 4100
     case unknownError = 9999
 }
