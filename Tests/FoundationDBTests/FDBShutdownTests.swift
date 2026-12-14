@@ -137,4 +137,18 @@ struct FDBShutdownTests {
             try await FDBShutdownTests.useClient(scenario: "write")
         }
     }
+
+    @Test("initialize rejects API versions below 520")
+    func initializeRejectsOldAPIVersion() async {
+        await #expect(processExitsWith: .exitCode(0)) {
+            for version in [0, 300, 519] {
+                let error = await #expect(throws: FDBError.self) {
+                    try await FDBClient.withClient(apiVersion: version) { client in
+                        // do nothing
+                    }
+                }
+                #expect(error?.code == FDBErrorCode.apiVersionInvalid.rawValue)
+            }
+        }
+    }
 }

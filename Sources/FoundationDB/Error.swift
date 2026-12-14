@@ -37,6 +37,7 @@ enum FDBErrorCode: Int32, CaseIterable {
     case networkAlreadySetup = 2009
     case rangeLimitsInvalid = 2012
     case apiVersionAlreadySet = 2201
+    case apiVersionInvalid = 2203
     case unknownError = 4000
     case internalError = 4100
 }

@@ -742,6 +742,7 @@ struct FoundationDBTests {
             (.networkAlreadySetup, "Network can be configured only once"),
             (.rangeLimitsInvalid, "Range limits not valid"),
             (.apiVersionAlreadySet, "API version may be set only once"),
+            (.apiVersionInvalid, "API version not supported"),
             (.unknownError, "An unknown error occurred"),
             (.internalError, "An internal error occurred"),
         ]
@@ -1713,3 +1714,4 @@ struct FoundationDBTests {
         }
     }
 }
+
