@@ -397,58 +397,75 @@ struct VersionstampTests {
         #expect(try Versionstamp.fromTuple(element: decoded[2]) == vs2)
     }
 
-    @Test("Integration: Write and read versionstamped key")
+    @Test("Integration: Write and read versionstamped key", .fdb)
     func testIntegrationWriteReadVersionstampedKey() async throws {
-        try await FDBClient.maybeInitialize()
-        let database = try FDBClient.openDatabase()
+        let database = FDBTestTrait.db!
+        let prefix = Subspace(tuple: Tuple("test_prefix_vs_key"))
 
-        let beginKey = Tuple("test_prefix").encode()
-        let endKey = Tuple("test_prefixx").encode()
+        let result = try await database.withTransaction { transaction in
+            let range = prefix.range()
+            transaction.clearRange(beginKey: range.begin, endKey: range.end)
 
-        // Clear test key range
-        let clearTransaction = try database.createTransaction()
-        clearTransaction.clearRange(beginKey: beginKey, endKey: endKey)
-        _ = try await clearTransaction.commit()
-
-        let vsIncomplete = Versionstamp.incomplete(userVersion: 0)
-        let tuple = Tuple("test_prefix", vsIncomplete)
-        let key = try tuple.encodeWithVersionstamp()
-
-        let transaction = try database.createTransaction()
-
-        // Write versionstamped key
-        transaction.atomicOp(
-            key: key,
-            param: [],
-            mutationType: .setVersionstampedKey
-        )
-
-        // Get committed versionstamp
-        let result = try await withThrowingTaskGroup(of: Optional<FDB.Bytes>.self) { group in
-            group.addTask { try await transaction.getVersionstamp() }
-            group.addTask {
-                try await Task.sleep(for: .milliseconds(100))
-                _ = try await transaction.commit();
-                return nil
-            }
-            let r1 = try await group.next()!
-            let r2 = try await group.next()!
-            return r1 ?? r2
+            // Write versionstamped key
+            let vsIncomplete = Versionstamp.incomplete(userVersion: 0)
+            let tuple = Tuple(vsIncomplete, "blah")
+            transaction.atomicOp(
+                key: try prefix.encodeWithVersionstamp(tuple),
+                param: [],
+                mutationType: .setVersionstampedKey
+            )
         }
 
         // Verify versionstamp was returned
-        #expect(result != nil)
-        #expect(result!.count == 10)
-        let vsCommit = Versionstamp(transactionVersion: result!)
+        let vs = try #require(result.commitVersion.versionstamp, "Commit should have mutated the database")
+        #expect(vs.count == 10)
+        let vsCommit = Versionstamp(transactionVersion: vs)
 
         // Verify that matches the key that was written.
-        let readTransaction = try database.createTransaction()
-        var iterator = readTransaction.getRange(beginKey: beginKey, endKey: endKey).makeAsyncIterator()
-        let first = try await iterator.next()
-        let second = try await iterator.next()
-        #expect(second == nil, "range should contain exactly one key")
-        let readTuple = try Tuple.decode(from: try #require(first).0)
-        let vsComplete = try Versionstamp.fromTuple(element: readTuple[1])
-        #expect(vsComplete == vsCommit, "versionstamp should match")
+        try await database.withTransaction { readTransaction in
+            let range = prefix.range()
+            let keys = try await readTransaction.getRange(begin: range.begin, end: range.end)
+            try #require(keys.count == 1, "range should contain exactly one key")
+            let (prefixStr, vsComplete, suffix): (String, Versionstamp, String) = try Tuple.decode(from: keys[0].key)
+            #expect(prefixStr == "test_prefix_vs_key")
+            #expect(vsComplete == vsCommit, "versionstamp should match")
+            #expect(suffix == "blah")
+        }
+    }
+
+    @Test("Integration: Write and read versionstamped value", .fdb)
+    func testIntegrationWriteReadVersionstampedValue() async throws {
+        let database = FDBTestTrait.db!
+        let prefix = Subspace(tuple: Tuple("test_prefix_vs_value"))
+
+        let result = try await database.withTransaction { transaction in
+            let range = prefix.range()
+            transaction.clearRange(beginKey: range.begin, endKey: range.end)
+
+            // Write versionstamped value
+            let vsIncomplete = Versionstamp.incomplete(userVersion: 0)
+            let tuple = Tuple("hello", vsIncomplete, 42)
+            transaction.atomicOp(
+                key: prefix.encode(Tuple("foo")),
+                param: try tuple.encodeWithVersionstamp(),
+                mutationType: .setVersionstampedValue
+            )
+        }
+
+        // Verify versionstamp was returned
+        let vs = try #require(result.commitVersion.versionstamp, "Commit should have mutated the database")
+        #expect(vs.count == 10)
+        let vsCommit = Versionstamp(transactionVersion: vs)
+
+        // Verify that matches the key that was written.
+        try await database.withTransaction { readTransaction in
+            let range = prefix.range()
+            let keys = try await readTransaction.getRange(begin: range.begin, end: range.end)
+            try #require(keys.count == 1, "range should contain exactly one key")
+            let (prefixStr, vsComplete, suffix): (String, Versionstamp, Int64) = try Tuple.decode(from: keys[0].value)
+            #expect(prefixStr == "hello")
+            #expect(vsComplete == vsCommit, "versionstamp should match")
+            #expect(suffix == Int64(42))
+        }
     }
 }

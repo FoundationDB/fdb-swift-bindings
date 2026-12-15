@@ -44,7 +44,7 @@ public enum FDB {
     ///
     /// Types conforming to this protocol can be used in range operations
     /// and other APIs that accept key selector parameters.
-    public protocol Selectable {
+    public protocol Selectable: Sendable {
         /// Converts this instance to a key selector.
         ///
         /// - Returns: A `KeySelector` representing this selectable.

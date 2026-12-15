@@ -22,28 +22,34 @@ import CFoundationDB
 /// A FoundationDB database connection.
 ///
 /// `FDBDatabase` represents a connection to a FoundationDB database and implements
-/// the `DatabaseProtocol` protocol. It provides transaction creation capabilities and
-/// automatically manages the underlying database connection resource.
+/// the `DatabaseProtocol` protocol. It provides transactions (see ``withManualTransaction(_:)`` and
+/// ``withTransaction(_:)``) and is only valid within the closure passed to ``FDBClient/withDatabase(clusterFilePath:operation:)``,
+/// which destroys the underlying database connection when the closure completes.
 ///
 /// ## Usage Example
 /// ```swift
-/// let database = try FDBClient.openDatabase()
-/// let transaction = try database.createTransaction()
+/// try await FDBClient.withDatabase(apiVersion: 710) { database in
+///     try await database.withTransaction { transaction in
+///         transaction.setValue([UInt8]("world".utf8), for: [UInt8]("hello".utf8))
+///     }
+/// }
 /// ```
-public final class FDBDatabase: DatabaseProtocol {
+public final class FDBDatabase: DatabaseProtocol, Destroyable {
+
+    public typealias Transaction = FDBTransaction
+
     /// The underlying FoundationDB database pointer.
-    private let database: OpaquePointer
+    private let database: SendablePointer
 
     /// Initializes a new database instance with the given database pointer.
     ///
     /// - Parameter database: The underlying FoundationDB database pointer.
     init(database: OpaquePointer) {
-        self.database = database
+        self.database = SendablePointer(pointer: database)
     }
 
-    /// Cleans up the database connection when the instance is deallocated.
-    deinit {
-        fdb_database_destroy(database)
+    func destroy() {
+        fdb_database_destroy(database.pointer)
     }
 
     /// Creates a new transaction for database operations.
@@ -53,9 +59,9 @@ public final class FDBDatabase: DatabaseProtocol {
     ///
     /// - Returns: A new transaction instance conforming to `TransactionProtocol`.
     /// - Throws: `FDBError` if the transaction cannot be created.
-    public func createTransaction() throws -> FDBTransaction {
+    private func createTransaction() throws -> FDBTransaction {
         var transaction: OpaquePointer?
-        let error = fdb_database_create_transaction(database, &transaction)
+        let error = fdb_database_create_transaction(database.pointer, &transaction)
         if error != 0 {
             throw FDBError(code: error)
         }
@@ -65,6 +71,14 @@ public final class FDBDatabase: DatabaseProtocol {
         }
 
         return FDBTransaction(transaction: tr)
+    }
+
+    public func withManualTransaction<Result>(_ operation: nonisolated(nonsending) (FDBTransaction) async throws -> sending Result) async throws -> sending Result {
+        let transaction = try createTransaction()
+        defer {
+            transaction.destroy()
+        }
+        return try await operation(transaction)
     }
 
     /// Sets a database option with a byte array value.
@@ -78,14 +92,14 @@ public final class FDBDatabase: DatabaseProtocol {
         if let value = value {
             error = value.withUnsafeBytes { bytes in
                 fdb_database_set_option(
-                    database,
+                    database.pointer,
                     FDBDatabaseOption(option.rawValue),
                     bytes.bindMemory(to: UInt8.self).baseAddress,
                     Int32(value.count)
                 )
             }
         } else {
-            error = fdb_database_set_option(database, FDBDatabaseOption(option.rawValue), nil, 0)
+            error = fdb_database_set_option(database.pointer, FDBDatabaseOption(option.rawValue), nil, 0)
         }
 
         if error != 0 {

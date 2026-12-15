@@ -9,43 +9,73 @@ Swift bindings for FoundationDB, providing a native Swift API for interacting wi
 ```swift
 import FoundationDB
 
-// Initialize FoundationDB
-try await FDBClient.initialize()
-let database = try FDBClient.openDatabase()
+// Starts the FoundationDB client and connects to a database. Both are cleaned up
+// by the library, so the `database` is only valid inside the closure.
+try await FDBClient.withDatabase(apiVersion: 710) { database in
+    // Use the database here (see below).
+}
 ```
+
+The FoundationDB network thread is started the first time a client is created and keeps running
+across calls (FoundationDB does not allow it to be restarted). It is stopped automatically when the
+process exits. To control when instead, call `try await FDBClient.shutdown()` once nothing is using the
+client any more; after that, the client cannot be started again in the same process. `FDBClient.withDatabase` is
+a shortcut for `FDBClient.withClient(apiVersion:)` followed by `client.withDatabase()`. Pass a
+`clusterFilePath` to connect to a specific cluster, or `NetworkOptions` to configure the client before
+it starts. Both `withClient` and `withDatabase` return whatever their closure returns.
+
+Connecting to a database is not free, so create one at application start up and reuse it, rather
+than opening a database for each operation.
 
 ### Basic Operations
 
 ```swift
-// Simple key-value operations
-try await database.withTransaction { transaction in
+// `withTransaction` retries the closure on retryable errors and commits the transaction when it returns.
+// It returns a `TransactionResult`: the closure's value in `result`, and the commit's `CommitVersion` in `commitVersion`.
+let greeting: String? = try await database.withTransaction { transaction in
     // Set a value
     let key = "hello"
     let value = "world"
     transaction.setValue([UInt8](value.utf8), for: [UInt8](key.utf8))
 
     // Get a value
-    if let valueBytes = try await transaction.getValue(for: [UInt8](key.utf8)) {
-        print(String(decoding: valueBytes, as: UTF8.self)) // "world"
-    }
+    let valueBytes = try await transaction.getValue(for: [UInt8](key.utf8))
 
     // Delete a key
     transaction.clear(key: [UInt8](key.utf8))
-}
+
+    return valueBytes.map { String(decoding: $0, as: UTF8.self) } // "world"
+}.result
 ```
+
+Because `withTransaction` may call the closure more than once, the closure should not have side effects outside
+of the transaction. To work with a single transaction without retries or an automatic commit, use
+`database.withManualTransaction`, and call `commit()` yourself.
 
 ### Range Queries
 
 ```swift
-// Efficient streaming over large result sets
-let sequence = transaction.getRange(
-    beginSelector: .firstGreaterOrEqual([UInt8]("user:".utf8)),
-    endSelector: .firstGreaterOrEqual([UInt8]("user;".utf8))
-)
+try await database.withTransaction { transaction in
+    // Reads the range in batches, fetching the next batch while the closure is processing the current one.
+    try await transaction.getRange(
+        begin: [UInt8]("user:".utf8),
+        end: [UInt8]("user;".utf8)
+    ) { key, value in
+        let userId = String(decoding: key, as: UTF8.self)
+        let userData = String(decoding: value, as: UTF8.self)
+        // Process each key-value pair
+        return true // Return `false` to stop reading early
+    }
+}
+```
 
-for try await (key, value) in sequence {
-    let userId = String(decoding: key, as: UTF8.self)
-    let userData = String(decoding: value, as: UTF8.self)
+The bounds can be byte arrays or strings (meaning the first key greater than or equal to that key), or an
+`FDB.KeySelector` such as `FDB.KeySelector.firstGreaterThan(key)` for more control. `getRange` also accepts
+`limit:` and `reverse:` arguments. Alternatively, `transaction.getRange(begin:end:)` without a closure returns an
+`AsyncSequence` that reads one batch at a time as it is iterated:
+
+```swift
+for try await (key, value) in transaction.getRange(begin: "user:", end: "user;") {
     // Process each key-value pair as it streams
 }
 ```
@@ -63,10 +93,10 @@ try await database.withTransaction { transaction in
 
 ## Requirements
 
-- Swift 6.1+
+- Swift 6.2+
 - FoundationDB 7.1+ client library and headers
 - `pkg-config`
-- macOS 12+ / Linux
+- macOS 15+ / Linux
 
 ## Finding the FoundationDB C bindings
 

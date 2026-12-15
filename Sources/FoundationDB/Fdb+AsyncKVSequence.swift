@@ -20,222 +20,146 @@
 
 /// Provides async sequence support for iterating over FoundationDB key-value ranges.
 ///
-/// This file implements efficient streaming iteration over large result sets from FoundationDB
-/// using Swift's AsyncSequence protocol with optimized background pre-fetching.
+/// The sequence is only ever handed to the `handler` passed to `getRange(begin:end:...handler:)`.
+/// That call owns a task group which reads the range in the background, so it can read the next batch
+/// while the handler processes the current one, and it guarantees that every background read has
+/// finished (or been cancelled) before `getRange` returns. No read is therefore ever in flight once
+/// the caller moves on, for example to `commit()`.
+
+import Synchronization
 
 extension FDB {
-    /// An asynchronous sequence that efficiently streams key-value pairs from FoundationDB.
+    /// An asynchronous sequence of the key-value pairs in a range, with the next batch pre-fetched.
     ///
-    /// `AsyncKVSequence` provides a Swift-native way to iterate over large result sets from
-    /// FoundationDB range queries without loading all data into memory at once. It implements
-    /// background pre-fetching to minimize network latency and maximize throughput.
-    ///
-    /// ## Usage
+    /// Obtain one through ``TransactionProtocol/getRange(begin:end:snapshot:limit:reverse:handler:)``;
+    /// it is only valid for the duration of that call's `handler`.
     ///
     /// ```swift
-    /// let sequence = transaction.getRange(
-    ///     beginSelector: .firstGreaterOrEqual("user:"),
-    ///     endSelector: .firstGreaterOrEqual("user;")
-    /// )
-    ///
-    /// for try await (key, value) in sequence {
-    ///     let userId = String(bytes: key)
-    ///     let userData = String(bytes: value)
-    ///     // Process each key-value pair as it's received
+    /// let total = try await transaction.getRange(begin: "user:", end: "user;") { sequence in
+    ///     var total = 0
+    ///     for try await (key, value) in sequence {
+    ///         total += value.count
+    ///     }
+    ///     return total
     /// }
     /// ```
     ///
-    /// ## Performance Characteristics
+    /// ## Pre-fetching
     ///
-    /// - **Streaming**: Results are processed as they arrive, not buffered entirely in memory
-    /// - **Background Pre-fetching**: Next batch is fetched concurrently while processing current batch
-    /// - **Configurable Batching**: Batch size can be tuned via `batchLimit` parameter
-    /// - **Snapshot Consistency**: Supports both snapshot and non-snapshot reads
+    /// A child task of `getRange` reads batches ahead of the consumer. It starts reading the first
+    /// batch immediately, and reads batch *n + 1* as soon as the iterator has received batch *n*, so at
+    /// most one batch is being read, and one is being consumed. It never reads further ahead.
     ///
-    /// ## Implementation Notes
+    /// ## Single pass
     ///
-    /// The sequence uses an optimized async iterator that:
-    /// 1. Starts pre-fetching the next batch immediately upon initialization
-    /// 2. Continues pre-fetching in background while serving current batch items
-    /// 3. Only blocks when transitioning between batches if pre-fetch isn't complete
-    ///
-    /// This design minimizes the impact of network latency on iteration performance.
+    /// The sequence can be iterated once, by one task. Calling `makeAsyncIterator()` a second time
+    /// (on this sequence or a copy of it) is a programmer error and traps: a second
+    /// iterator would share the underlying stream with the first and silently skip elements. Iterating from
+    /// several tasks is also not supported.
     public struct AsyncKVSequence: AsyncSequence {
-        public typealias Element = (Bytes, Bytes)
+        public typealias Element = (key: Bytes, value: Bytes)
+        public typealias Failure = any Error
 
-        /// The transaction used for range queries
-        let transaction: TransactionProtocol
-        /// Starting key selector for the range
-        let beginSelector: FDB.KeySelector
-        /// Ending key selector for the range (exclusive)
-        let endSelector: FDB.KeySelector
-        /// Whether to use snapshot reads
-        let snapshot: Bool
-        /// Maximum number of key-value pairs to fetch per batch (0 = use FDB default)
-        let batchLimit: Int = 0
+        private let batches: AsyncThrowingStream<ResultRange, any Error>
+        private let credits: AsyncStream<Void>.Continuation
+        /// Shared by all copies of this sequence, so that every copy counts towards the single iterator.
+        private let iteratorCreated = IteratorFlag()
 
-        /// Creates a new async iterator for this sequence.
-        ///
-        /// The iterator begins background pre-fetching immediately upon creation to minimize
-        /// latency for the first `next()` call.
-        ///
-        /// - Returns: A new `AsyncIterator` configured for this sequence
-        public func makeAsyncIterator() -> AsyncIterator {
-            AsyncIterator(
-                transaction: transaction,
-                beginSelector: beginSelector,
-                endSelector: endSelector,
-                snapshot: snapshot,
-                batchLimit: batchLimit
-            )
+        private final class IteratorFlag: Sendable {
+            let created = Mutex(false)
         }
 
-        /// High-performance async iterator with background pre-fetching.
-        ///
-        /// This iterator implements an optimized batching strategy:
-        ///
-        /// 1. **Immediate Pre-fetch**: Starts fetching the first batch during initialization
-        /// 2. **Background Pre-fetch**: While serving items from current batch, pre-fetches next batch
-        /// 3. **Minimal Blocking**: Only blocks when current batch is exhausted and next isn't ready
-        ///
-        /// ## Performance Benefits
-        ///
-        /// - **Overlapped I/O**: Network requests happen concurrently with data processing
-        /// - **Reduced Latency**: Pre-fetching hides network round-trip time
-        /// - **Memory Efficient**: Only keeps 1-2 batches in memory at any time
-        ///
-        /// ## Thread Safety
-        ///
-        /// This iterator is **not** thread-safe. Each iterator should be used by a single task.
-        /// Multiple iterators can be created from the same sequence for concurrent processing.
+        init(batches: AsyncThrowingStream<ResultRange, any Error>, credits: AsyncStream<Void>.Continuation) {
+            self.batches = batches
+            self.credits = credits
+        }
+
+        public func makeAsyncIterator() -> AsyncIterator {
+            let alreadyCreated = iteratorCreated.created.withLock { created in
+                defer { created = true }
+                return created
+            }
+            precondition(
+                !alreadyCreated,
+                "FDB.AsyncKVSequence supports only a single iterator; makeAsyncIterator() was called more than once"
+            )
+            return AsyncIterator(batches: batches.makeAsyncIterator(), credits: credits)
+        }
+
         public struct AsyncIterator: AsyncIteratorProtocol {
-            /// Transaction used for all range queries
-            private let transaction: TransactionProtocol
-            /// Key selector for the next batch to fetch
-            private var nextBeginSelector: FDB.KeySelector
-            /// End key selector (remains constant)
-            private let endSelector: FDB.KeySelector
-            /// Whether to use snapshot reads
-            private let snapshot: Bool
-            /// Batch size limit
-            private let batchLimit: Int
+            private var batches: AsyncThrowingStream<ResultRange, any Error>.AsyncIterator
+            private let credits: AsyncStream<Void>.Continuation
+            private var current: ResultRange = .init(records: [], more: true)
+            private var index = 0
 
-            /// Current batch of records being served
-            private var currentBatch: ResultRange = .init(records: [], more: true)
-            /// Index of next item to return from current batch
-            private var currentIndex: Int = 0
-            /// Background task pre-fetching the next batch
-            private var preFetchTask: Task<ResultRange?, Error>?
-
-            /// Returns `true` when all available data has been consumed
-            private var isExhausted: Bool {
-                currentBatchExhausted && !currentBatch.more
-            }
-
-            /// Returns `true` when current batch has no more items to serve
-            private var currentBatchExhausted: Bool {
-                currentIndex >= currentBatch.records.count
-            }
-
-            /// Initializes the iterator and immediately starts pre-fetching the first batch.
-            ///
-            /// - Parameters:
-            ///   - transaction: The transaction to use for range queries
-            ///   - beginSelector: Starting key selector for the range
-            ///   - endSelector: Ending key selector for the range (exclusive)
-            ///   - snapshot: Whether to use snapshot reads
-            ///   - batchLimit: Maximum items per batch (0 = FDB default)
-            init(
-                transaction: TransactionProtocol, beginSelector: FDB.KeySelector,
-                endSelector: FDB.KeySelector, snapshot: Bool, batchLimit: Int
+            fileprivate init(
+                batches: AsyncThrowingStream<ResultRange, any Error>.AsyncIterator,
+                credits: AsyncStream<Void>.Continuation
             ) {
-                self.transaction = transaction
-                nextBeginSelector = beginSelector
-                self.endSelector = endSelector
-                self.batchLimit = batchLimit
-                self.snapshot = snapshot
-
-                // Start fetching immediately to minimize latency on first next() call
-                startBackgroundPreFetch()
+                self.batches = batches
+                self.credits = credits
             }
 
-            /// Returns the next key-value pair in the sequence.
-            ///
-            /// This method implements the core iteration logic with optimal performance:
-            ///
-            /// 1. If current batch has items, return next item immediately
-            /// 2. If current batch is exhausted, wait for pre-fetched batch
-            /// 3. Continue pre-fetching next batch in background
-            ///
-            /// The method only blocks on network I/O when transitioning between batches
-            /// and the next batch isn't ready yet.
-            ///
-            /// - Returns: The next key-value pair, or `nil` if sequence is exhausted
-            /// - Throws: `FDBError` if the database operation fails
-            public mutating func next() async throws -> Element? {
-                if isExhausted {
-                    return nil
+            public mutating func next(isolation actor: isolated (any Actor)? = #isolation) async throws -> Element? {
+                // Skip empty batches (the final batch may be empty).
+                while index >= current.records.count {
+                    guard let batch = try await batches.next(isolation: actor) else {
+                        return nil
+                    }
+                    current = batch
+                    index = 0
+                    // Having received a batch, let the reader start on the next one.
+                    credits.yield()
                 }
-
-                if currentBatchExhausted {
-                    try await updateCurrentBatch()
-                }
-
-                if currentBatchExhausted {
-                    // If last fetch didn't bring any new records, we've read everything.
-                    return nil
-                }
-
-                let keyValue = currentBatch.records[currentIndex]
-                currentIndex += 1
-                return keyValue
+                let record = current.records[index]
+                index += 1
+                return record
             }
+        }
+    }
 
-            /// Updates the current batch with pre-fetched data and starts next pre-fetch.
-            ///
-            /// This method is called when the current batch is exhausted and we need to
-            /// move to the next batch. It waits for the background pre-fetch task to complete,
-            /// updates the iterator state, and starts pre-fetching the subsequent batch.
-            ///
-            /// - Throws: `FDBError` if the pre-fetch operation failed
-            private mutating func updateCurrentBatch() async throws {
-                guard let nextBatch = try await preFetchTask?.value else {
-                    throw FDBError(.clientError)
+    /// Reads `begin ..< end` in batches, sending each to `batches` once the reader has been granted
+    /// a credit by the consumer. Runs as a child task of `getRange` and ends when the range is
+    /// exhausted, the limit is reached, an error occurs, or the task is cancelled.
+    static func readBatches<Transaction: TransactionProtocol>(
+        transaction: Transaction,
+        begin: KeySelector,
+        end: KeySelector,
+        snapshot: Bool,
+        limit: Int,
+        reverse: Bool,
+        credits: AsyncStream<Void>,
+        batches: AsyncThrowingStream<ResultRange, any Error>.Continuation
+    ) async {
+        var begin = begin
+        var end = end
+        var remaining = limit
+        do {
+            // The stream of credits ends when the consumer is done or this task is cancelled.
+            for await _ in credits {
+                let range = try await transaction.getRangeNative(
+                    beginSelector: begin, endSelector: end, limit: remaining, snapshot: snapshot, reverse: reverse
+                )
+                // Subtract the records read from the limit (a limit of 0 means unlimited).
+                if limit != 0 {
+                    remaining -= range.records.count
                 }
+                let moreToRead = (limit == 0 || remaining > 0) && range.more
+                batches.yield(range)
+                guard moreToRead else { break }
 
-                assert(currentIndex >= currentBatch.records.count)
-                currentBatch = nextBatch
-                currentIndex = 0
-
-                if !currentBatch.records.isEmpty, currentBatch.more {
-                    let lastKey = nextBatch.records.last!.0
-                    nextBeginSelector = FDB.KeySelector.firstGreaterThan(lastKey)
-                    startBackgroundPreFetch()
+                guard let lastKey = range.records.last?.0 else {
+                    throw FDBError(.rangeLimitsInvalid)
+                }
+                if reverse {
+                    end = .firstGreaterOrEqual(lastKey)
                 } else {
-                    preFetchTask = nil
+                    begin = .firstGreaterThan(lastKey)
                 }
             }
-
-            /// Starts background pre-fetching of the next batch.
-            ///
-            /// This method creates a background Task that performs the next range query
-            /// concurrently. The task captures all necessary values to avoid reference
-            /// cycles and ensure thread safety.
-            ///
-            /// The pre-fetch runs independently and can complete while the iterator
-            /// is serving items from the current batch, minimizing blocking time
-            /// during batch transitions.
-            private mutating func startBackgroundPreFetch() {
-                preFetchTask = Task {
-                    [transaction, nextBeginSelector, endSelector, batchLimit, snapshot] in
-                    return try await transaction.getRangeNative(
-                        beginSelector: nextBeginSelector,
-                        endSelector: endSelector,
-                        limit: batchLimit,
-                        snapshot: snapshot
-                    )
-                }
-            }
+            batches.finish()
+        } catch {
+            batches.finish(throwing: error)
         }
     }
 }

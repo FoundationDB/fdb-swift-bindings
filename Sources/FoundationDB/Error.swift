@@ -20,19 +20,26 @@
 import CFoundationDB
 
 // TODO: These should be auto-generated like other bindings
+/// The subset of FDB error codes that the bindings refer to by name. The values are the numeric
+/// codes from the C client (see `flow/include/flow/error_definitions.h` in the FoundationDB repository).
 enum FDBErrorCode: Int32, CaseIterable {
-    case notCommitted = 1007
-    case transactionTooOld = 1020
-    case futureVersion = 1021
+    case transactionTooOld = 1007
+    case futureVersion = 1009
+    case notCommitted = 1020
+    case commitUnknownResult = 1021
     case transactionCancelled = 1025
     case transactionTimedOut = 1031
     case processBehind = 1037
+    case operationCancelled = 1101
     case tagThrottled = 1213
-    case internalError = 2000
-    case networkError = 2201
+    case clientInvalidOperation = 2000
+    case networkNotSetup = 2008
+    case networkAlreadySetup = 2009
+    case rangeLimitsInvalid = 2012
+    case apiVersionAlreadySet = 2201
     case apiVersionInvalid = 2203
-    case clientError = 4100
-    case unknownError = 9999
+    case unknownError = 4000
+    case internalError = 4100
 }
 
 public struct FDBError: Error, CustomStringConvertible {
@@ -59,11 +66,15 @@ public struct FDBError: Error, CustomStringConvertible {
 
     public var isRetryable: Bool {
         switch code {
-        case FDBErrorCode.notCommitted.rawValue:
-            return true
         case FDBErrorCode.transactionTooOld.rawValue:
             return true
         case FDBErrorCode.futureVersion.rawValue:
+            return true
+        case FDBErrorCode.notCommitted.rawValue:
+            return true
+        case FDBErrorCode.commitUnknownResult.rawValue:
+            // The C client's own retry logic (`fdb_transaction_on_error`) retries this error, so it is
+            // treated as retryable here. Note that this is only safe for idempotent transactions.
             return true
         case FDBErrorCode.transactionCancelled.rawValue:
             return false
