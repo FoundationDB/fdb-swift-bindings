@@ -45,19 +45,19 @@ struct FDBShutdownTests {
             case "start":
                 break
             case "read":
-                try await database.withTransaction { transaction in
+                try await database.withManualTransaction { transaction in
                     _ = try await transaction.getReadVersion()
                     _ = try await transaction.getValue(for: Array("swiftbindings_shutdown_key".utf8))
                 }
             case "range":
-                try await database.withTransaction { transaction in
-                    try await transaction.getRange(begin: "swiftbindings_shutdown_a", end: "swiftbindings_shutdown_b") { _, _ in true }
+                try await database.withManualTransaction { transaction in
+                    _ = try await transaction.getRange(begin: "swiftbindings_shutdown_a", end: "swiftbindings_shutdown_b")
                 }
             case "write":
                 // Commits twice and leaves nothing behind.
                 let key = Array("swiftbindings_shutdown_key".utf8)
-                try await database.run { transaction in transaction.setValue([1], for: key) }
-                try await database.run { transaction in transaction.clear(key: key) }
+                try await database.withTransaction { transaction in transaction.setValue([1], for: key) }
+                try await database.withTransaction { transaction in transaction.clear(key: key) }
             default:
                 preconditionFailure("Unknown scenario \(scenario)")
             }
@@ -146,6 +146,9 @@ struct FDBShutdownTests {
                     try await FDBClient.withClient(apiVersion: version) { client in
                         // do nothing
                     }
+                }
+                FDBNetwork.shared.withLock {
+                    #expect($0 == nil, "Network should not have been initialized")
                 }
                 #expect(error?.code == FDBErrorCode.apiVersionInvalid.rawValue)
             }

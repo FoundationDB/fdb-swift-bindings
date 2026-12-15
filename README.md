@@ -30,8 +30,9 @@ than opening a database for each operation.
 ### Basic Operations
 
 ```swift
-// `run` retries the closure on retryable errors and commits the transaction when it returns.
-let greeting: String? = try await database.run { transaction in
+// `withTransaction` retries the closure on retryable errors and commits the transaction when it returns.
+// It returns a `TransactionResult`: the closure's value in `result`, and the commit's `CommitVersion` in `commitVersion`.
+let greeting: String? = try await database.withTransaction { transaction in
     // Set a value
     let key = "hello"
     let value = "world"
@@ -44,17 +45,17 @@ let greeting: String? = try await database.run { transaction in
     transaction.clear(key: [UInt8](key.utf8))
 
     return valueBytes.map { String(decoding: $0, as: UTF8.self) } // "world"
-}
+}.result
 ```
 
-Because `run` may call the closure more than once, the closure should not have side effects outside
+Because `withTransaction` may call the closure more than once, the closure should not have side effects outside
 of the transaction. To work with a single transaction without retries or an automatic commit, use
-`database.withTransaction`, and call `commit()` yourself.
+`database.withManualTransaction`, and call `commit()` yourself.
 
 ### Range Queries
 
 ```swift
-try await database.run { transaction in
+try await database.withTransaction { transaction in
     // Reads the range in batches, fetching the next batch while the closure is processing the current one.
     try await transaction.getRange(
         begin: [UInt8]("user:".utf8),
@@ -82,7 +83,7 @@ for try await (key, value) in transaction.getRange(begin: "user:", end: "user;")
 ### Atomic Operations
 
 ```swift
-try await database.run { transaction in
+try await database.withTransaction { transaction in
     // Atomic increment
     let counterKey = "counter"
     let increment = withUnsafeBytes(of: Int64(1).littleEndian) { Array($0) }

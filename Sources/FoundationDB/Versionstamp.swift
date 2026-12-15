@@ -33,17 +33,23 @@ import Foundation
 ///
 /// Example usage:
 /// ```swift
-/// // Create an incomplete versionstamp for writing
-/// let vs = Versionstamp.incomplete(userVersion: 0)
-/// let tuple = Tuple("prefix", vs)
-/// let key = try tuple.encodeWithVersionstamp()
-/// transaction.atomicOp(key: key, param: [], mutationType: .setVersionstampedKey)
+/// // Write a key containing an incomplete versionstamp, which FDB completes when the transaction commits
+/// let result = try await database.withTransaction { transaction in
+///     let vs = Versionstamp.incomplete(userVersion: 0)
+///     let tuple = Tuple("prefix", vs)
+///     let key = try tuple.encodeWithVersionstamp()
+///     transaction.atomicOp(key: key, param: [], mutationType: .setVersionstampedKey)
+/// }
 ///
-/// // After commit, read the completed versionstamp
-/// let committedVersion = try await transaction.getVersionstamp()
-/// let complete = Versionstamp(transactionVersion: committedVersion!, userVersion: 0)
+/// // The commit's versionstamp is part of the result. The transaction wrote to the database, so it is
+/// // ``CommitVersion/mutated(version:versionstamp:)``.
+/// if let transactionVersion = result.commitVersion.versionstamp {
+///     let complete = Versionstamp(transactionVersion: transactionVersion, userVersion: 0)
+/// }
 /// ```
-
+///
+/// A transaction's own versionstamp is available only from its commit: see ``CommitVersion`` and
+/// ``TransactionProtocol/commit()``.
 public struct Versionstamp: Sendable, Hashable, Equatable, Comparable, CustomStringConvertible {
 
     // MARK: - Constants

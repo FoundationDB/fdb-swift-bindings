@@ -33,31 +33,103 @@ public protocol DatabaseProtocol: Sendable {
     /// - Throws: `FDBError` if the transaction cannot be created.
     // func createTransaction() throws -> Transaction
 
-    /// Executes a transaction with automatic retry logic.
+    /// Creates a transaction and passes it to `operation`, destroying it when `operation` finishes.
     ///
-    /// This method automatically handles transaction retries for retryable errors,
-    /// providing a convenient way to execute transactional operations reliably.
+    /// This is the low-level entry point: the transaction is **not** committed and the operation is **not**
+    /// retried. The caller must call `commit()` (and handle retryable errors, e.g. with `onError(_:)`) itself.
+    /// Most code should use ``withTransaction(_:)``, which does both.
     ///
     /// The operation runs on the caller's actor (if any), so it may use state isolated to that actor.
     ///
     /// - Parameter operation: The operation to execute within the transaction context.
-    /// - Returns: The result of the transaction operation.
-    /// - Throws: `FDBError` if the transaction fails after all retry attempts.
-    func withTransaction<Result>(
+    /// - Returns: Whatever `operation` returns.
+    /// - Throws: `FDBError` if the transaction cannot be created, or any error thrown by `operation`.
+    func withManualTransaction<Result>(
         _ operation: (Transaction) async throws -> sending Result
     ) async throws -> sending Result
 }
 
+/// Identifies the commit of a transaction: where it falls in the database's serial order of commits.
+///
+/// Every transaction that changes the database is assigned a commit version, and a versionstamp that is
+/// derived from it, when it commits. Commit versions are what order those transactions. A read-only
+/// transaction changes nothing, so it has no commit version and no place in that order; the order in which it
+/// observes the database is determined by its read version (see ``TransactionProtocol/getReadVersion()``).
+///
+/// This value is returned by ``TransactionProtocol/commit()`` and, as
+/// ``TransactionResult/commitVersion``, by ``DatabaseProtocol/withTransaction(_:)``.
+public enum CommitVersion: Sendable, Equatable, Hashable {
+    /// The transaction made no changes, so it was assigned no commit version.
+    case readOnly
+
+    /// The transaction changed the database.
+    ///
+    /// - Parameters:
+    ///   - version: The commit version.
+    ///   - versionstamp: The 10-byte versionstamp of the commit, which is the commit version followed by
+    ///     the commit's position within that version's batch. Use it to complete a
+    ///     ``Versionstamp`` that was written incomplete in this transaction.
+    case mutated(version: FDB.Version, versionstamp: FDB.Bytes)
+
+    /// The commit version, or `nil` if the transaction was ``readOnly``.
+    public var version: FDB.Version? {
+        switch self {
+        case .readOnly:
+            nil
+        case let .mutated(version: version, versionstamp: _):
+            version
+        }
+    }
+
+    /// The 10-byte versionstamp of the commit, or `nil` if the transaction was ``readOnly``.
+    public var versionstamp: FDB.Bytes? {
+        switch self {
+        case .readOnly:
+            nil
+        case let .mutated(version: _, versionstamp: versionstamp):
+            versionstamp
+        }
+    }
+}
+
+/// The outcome of a transaction run with ``DatabaseProtocol/withTransaction(_:)``: the `result` of
+/// the user's operation, together with the ``CommitVersion`` at which the transaction committed.
+public struct TransactionResult<Result> {
+    /// The value returned by the operation.
+    public let result: Result
+    /// The commit version of the transaction that produced `result`.
+    public let commitVersion: CommitVersion
+}
+
+extension TransactionResult: Sendable where Result: Sendable {
+}
+
+extension TransactionResult: Equatable where Result: Equatable {
+}
+
+extension TransactionResult: Hashable where Result: Hashable {
+}
+
 extension DatabaseProtocol {
-    public func run<Result>(_ operation: (Transaction) async throws -> sending Result) async throws -> sending Result {
+    /// Runs `operation` in a transaction, commits it, and retries on retryable errors.
+    ///
+    /// Because the operation may run more than once, it must not have side effects outside of the transaction.
+    /// A `commit_unknown_result` error is retried too, so the operation should also be idempotent.
+    ///
+    /// - Parameter operation: The operation to execute within the transaction context.
+    /// - Returns: The operation's result together with the ``CommitVersion`` at which it committed, as a ``TransactionResult``.
+    /// - Throws: A non-retryable `FDBError`, a retryable one once the retries are exhausted, or any error
+    ///   thrown by `operation`.
+    @discardableResult
+    public func withTransaction<Result>(_ operation: (Transaction) async throws -> sending Result) async throws -> sending TransactionResult<Result> {
         let maxRetries = 100 // TODO: Remove this.
 
         for attempt in 0 ..< maxRetries {
-            let maybeResult: Result? = try await self.withTransaction { transaction in
+            let result: TransactionResult<Result>? = try await self.withManualTransaction { transaction in
                 do {
                     let result = try await operation(transaction)
-                    let committed = try await transaction.commit()
-                    return committed ? result : nil
+                    let commitVersion = try await transaction.commit()
+                    return TransactionResult(result: result, commitVersion: commitVersion)
                 } catch {
                     // TODO: If user wants to cancel, don't retry.
                     transaction.cancel()
@@ -71,7 +143,7 @@ extension DatabaseProtocol {
                     throw error
                 }
             }
-            if let result = maybeResult {
+            if let result {
                 return result
             }
         }
@@ -79,6 +151,7 @@ extension DatabaseProtocol {
         throw FDBError(.transactionTooOld)
     }
 }
+
 
 /// Protocol defining the interface for FoundationDB transactions.
 ///
@@ -136,7 +209,8 @@ public protocol TransactionProtocol: Sendable {
     /// Retrieves key-value pairs within a range using key selectors.
     ///
     /// This method directly calls FDB's C `fdb_transaction_get_range()` API.
-    /// Prefer using `getRange()` instead, which returns an `AsyncSequence` for better ergonomics.
+    /// Prefer using `getRange(begin:end:snapshot:limit:reverse:handler:)` instead, which provides an
+    /// `AsyncSequence` of the results and pre-fetches the next batch.
     ///
     /// - Parameters:
     ///   - beginSelector: The key selector for the start of the range.
@@ -152,22 +226,16 @@ public protocol TransactionProtocol: Sendable {
 
     /// Commits the transaction.
     ///
-    /// - Returns: `true` if the transaction was successfully committed.
+    /// - Returns: The ``CommitVersion`` at which the transaction committed: ``CommitVersion/readOnly`` if it
+    ///   made no changes, and ``CommitVersion/mutated(version:versionstamp:)`` otherwise.
     /// - Throws: `FDBError` if the commit fails.
-    func commit() async throws -> Bool
+    @discardableResult
+    func commit() async throws -> CommitVersion
 
     /// Cancels the transaction.
     ///
     /// After calling this method, the transaction cannot be used for further operations.
     func cancel()
-
-    /// Gets the versionstamp for this transaction.
-    ///
-    /// The versionstamp is only available after the transaction has been committed.
-    ///
-    /// - Returns: The transaction's versionstamp as a key, or nil if not available.
-    /// - Throws: `FDBError` if the operation fails.
-    func getVersionstamp() async throws -> FDB.Bytes?
 
     /// Sets the read version for snapshot reads.
     ///
@@ -212,14 +280,6 @@ public protocol TransactionProtocol: Sendable {
     /// - Returns: An array of keys representing split points.
     /// - Throws: `FDBError` if the operation fails.
     func getRangeSplitPoints(beginKey: FDB.Bytes, endKey: FDB.Bytes, chunkSize: Int) async throws -> [[UInt8]]
-
-    /// Returns the version number at which a committed transaction modified the database.
-    ///
-    /// Must only be called after a successful commit. Read-only transactions return -1.
-    ///
-    /// - Returns: The committed version number.
-    /// - Throws: `FDBError` if called before commit or if the operation fails.
-    func getCommittedVersion() throws -> FDB.Version
 
     /// Returns the approximate transaction size so far.
     ///
@@ -290,82 +350,63 @@ extension TransactionProtocol {
         try await getKey(selector: selector, snapshot: snapshot)
     }
 
-    public func getRange(
-        begin: some FDB.Selectable, end: some FDB.Selectable, snapshot: Bool = false
-    ) -> FDB.AsyncKVSequence {
-        FDB.AsyncKVSequence(
-            transaction: self,
-            beginSelector: begin.toKeySelector(),
-            endSelector: end.toKeySelector(),
-            snapshot: snapshot
-        )
-    }
+    /// Reads a range as an `AsyncSequence`, pre-fetching the next batch while the current one is processed.
+    ///
+    /// The background reads run in a task group owned by this call, and all of them have finished (or
+    /// been cancelled) by the time it returns, whether `handler` returns or throws. It is therefore
+    /// safe to use the transaction, for example to `commit()`, as soon as this call returns.
+    /// The sequence must not escape `handler`.
+    ///
+    /// - Parameters:
+    ///   - begin: The start of the range.
+    ///   - end: The end of the range (exclusive).
+    ///   - snapshot: Whether to perform snapshot reads.
+    ///   - limit: Maximum number of key-value pairs to read (0 for no limit).
+    ///   - reverse: Whether to scan in reverse.
+    ///   - handler: Consumes the key-value pairs.
+    /// - Returns: Whatever `handler` returns.
+    /// - Throws: `FDBError` if a read fails, or any error thrown by `handler`.
+    public func getRange<Result>(
+        begin: some FDB.Selectable, end: some FDB.Selectable,
+        snapshot: Bool = false, limit: Int = 0, reverse: Bool = false,
+        handler: (FDB.AsyncKVSequence) async throws -> sending Result
+    ) async throws -> Result {
+        let (batches, batchesContinuation) = AsyncThrowingStream<ResultRange, any Error>.makeStream()
+        let (credits, creditsContinuation) = AsyncStream<Void>.makeStream()
+        // One initial credit lets the first read start right away.
+        creditsContinuation.yield()
+        let beginSelector = begin.toKeySelector()
+        let endSelector = end.toKeySelector()
+        let sequence = FDB.AsyncKVSequence(batches: batches, credits: creditsContinuation)
 
-    public func getRange(begin: some FDB.Selectable, end: some FDB.Selectable,
-                         snapshot: Bool = false, limit: Int = 0, reverse: Bool = false,
-                         operation: (FDB.Bytes, FDB.Bytes) async throws -> Bool) async throws {
-        try await withThrowingTaskGroup { group in
-            // Begin initial fetch of the range.
+        return try await withThrowingTaskGroup { group in
             group.addTask {
-                try await getRangeNative(beginSelector: begin.toKeySelector(), endSelector: end.toKeySelector(), limit: limit, snapshot: snapshot, reverse: reverse)
+                await FDB.readBatches(
+                    transaction: self, begin: beginSelector, end: endSelector,
+                    snapshot: snapshot, limit: limit, reverse: reverse,
+                    credits: credits, batches: batchesContinuation
+                )
             }
 
-            var currentLimit = limit
-            for try await rangeResult in group {
-                // Subtract the records read from the limit (unless we're given limit 0, which means unlimited)
-                let moreToRead: Bool
-                if currentLimit != 0 {
-                    currentLimit -= rangeResult.records.count
-                    moreToRead = currentLimit > 0 && rangeResult.more
-                } else {
-                    moreToRead = rangeResult.more
-                }
-
-                // If there's more data to read, start another fetch in the background
-                if moreToRead {
-                    guard let lastKey = rangeResult.records.last?.0 else {
-                        throw FDBError(.rangeLimitsInvalid)
-                    }
-                    let limitForIteration = currentLimit
-                    group.addTask {
-                        let newBegin: FDB.KeySelector
-                        let newEnd: FDB.KeySelector
-                        if reverse {
-                            newBegin = begin.toKeySelector()
-                            newEnd = FDB.KeySelector.firstGreaterOrEqual(lastKey)
-                        } else {
-                            newBegin = FDB.KeySelector.firstGreaterThan(lastKey)
-                            newEnd = end.toKeySelector()
-                        }
-
-                        return try await getRangeNative(beginSelector: newBegin, endSelector: newEnd, limit: limitForIteration, snapshot: snapshot, reverse: reverse)
-                    }
-                }
-
-                // Consume elements from the range until we get a "false" signal from the operation
-                for (k, v) in rangeResult.records {
-                    guard try await operation(k, v) else {
-                        group.cancelAll()
-                        return
-                    }
-                }
-
-                // We've consumed the entire range. Return now
-                guard moreToRead else {
-                    return
-                }
+            // Stop the reader however the handler exits. The task group then waits for it (and for
+            // any read in flight) before this call returns, so no read outlives it.
+            defer {
+                creditsContinuation.finish()
+                group.cancelAll()
             }
+
+            return try await handler(sequence)
         }
     }
-
     public func getRange(begin: some FDB.Selectable, end: some FDB.Selectable,
                          snapshot: Bool = false, limit: Int = 0, reverse: Bool = false) async throws -> [(key: FDB.Bytes, value: FDB.Bytes)] {
-        var results: [(key: FDB.Bytes, value: FDB.Bytes)] = []
-        try await getRange(begin: begin, end: end, snapshot: snapshot, limit: limit, reverse: reverse) {
-            results.append(($0, $1))
-            return true
+        try await getRange(begin: begin, end: end, snapshot: snapshot, limit: limit, reverse: reverse) { sequence in
+            var results: [(key: FDB.Bytes, value: FDB.Bytes)] = []
+            for try await element in sequence {
+                results.append(element)
+            }
+            return results
         }
-        return results
     }
 
     public func setOption(forOption option: FDB.TransactionOption) throws {

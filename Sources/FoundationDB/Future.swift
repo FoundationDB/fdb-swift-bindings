@@ -64,22 +64,29 @@ func getFuture<T: FutureResult>(futureCreator: () -> OpaquePointer) async throws
 
 /// A Swift wrapper for FoundationDB C futures that provides async/await support.
 ///
-/// Usage should be mediated through the `getFuture` method above. This ensures that any future
-/// that gets created is destroyed, and that
-fileprivate struct Future<T: FutureResult>: ~Copyable {
+/// Usually usage is mediated through the `getFuture` method above, which creates a future and waits for
+/// it. A `Future` can also be created on its own, when the C future has to be started at a particular
+/// time but only waited on later (see `FDBTransaction.commit()`).
+///
+/// A `Future` that is never waited on is automatically cancelled when it goes out of scope: it is
+/// `~Copyable`, so its `deinit` runs exactly once, on every exit path, and `deinit` destroys the C future.
+/// `fdb_future_destroy` also cancels the future (and its operation, if still outstanding), so there is
+/// nothing to clean up explicitly, and nothing leaks.
+struct Future<T: FutureResult>: ~Copyable {
     /// The underlying C future pointer.
     private let cFuture: SendablePointer
 
     /// Initializes a new Future with the given C future pointer.
     ///
     /// - Parameter cFuture: The C future pointer to wrap. The `Future` takes ownership.
-    fileprivate init(_ cFuture: CFuturePtr) {
+    init(_ cFuture: CFuturePtr) {
         self.cFuture = SendablePointer(pointer: cFuture)
     }
 
     deinit {
         // Safe to put the destroy call in the deinitializer as this is a ~Copyable struct.
-        // This will get invoked as soon as the future is consumed.
+        // This will get invoked as soon as the future is consumed, or when it goes out of scope without
+        // having been waited on. Destroying a future also cancels it if it is still outstanding.
         fdb_future_destroy(cFuture.pointer)
     }
 

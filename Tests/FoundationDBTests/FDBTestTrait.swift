@@ -55,7 +55,7 @@ struct FDBTestTrait: SuiteTrait, TestTrait, TestScoping {
         // We should have a separate (recursive) test trait that creates a unique subspace for each test and
         // manages clearing it out between runs. This blocks our ability to run tests in parallel.
         // See: https://github.com/FoundationDB/fdb-swift-bindings/issues/26
-        try await database.run { transaction in
+        try await database.withTransaction { transaction in
             // Clear all keys beginning with "test_"
             transaction.clearRange(beginKey: "test_", endKey: "test`")
         }
@@ -86,7 +86,7 @@ struct TransactionTestTrait: TestTrait, TestScoping {
     }
 
     private func runInDatabase(db: FDBDatabase, performing function: @concurrent @Sendable () async throws -> Void) async throws {
-        try await db.withTransaction { transaction in
+        try await db.withManualTransaction { transaction in
             try await TransactionTestTrait.$tr.withValue(transaction) {
                 try await function()
             }

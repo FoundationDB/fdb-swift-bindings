@@ -134,18 +134,46 @@ public final class FDBTransaction: TransactionProtocol, Destroyable {
         return result.value
     }
 
-    public func commit() async throws -> Bool {
-        let _: ResultVoid = try await getFuture { fdb_transaction_commit(transaction.pointer) }
-        return true
+    @discardableResult
+    public func commit() async throws -> CommitVersion {
+        // The API for versionstamps is a bit odd. The future must be begun before the commit, but then
+        // only waited on after. The easiest way to ensure that this future gets scheduled by the FDB
+        // network thread is to use an FDB Futures directly here. (In theory, an async let would almost
+        // work, but it can't guarantee when the FDB network thread gets the request.)
+        //
+        // If the commit fails (or anything else throws before we wait on this future), the future is
+        // automatically cancelled: it is destroyed in its `deinit` when it leaves scope, and destroying
+        // a C future cancels it. There is nothing to clean up by hand.
+        let versionstampFuture: Future<ResultKey> = Future(fdb_transaction_get_versionstamp(transaction.pointer))
+
+        // Actually commit
+        _ = try await getFuture { fdb_transaction_commit(transaction.pointer) } as ResultVoid
+
+        do {
+            // Collect the commit version and versionstamp. If the committed version is less than zero, then
+            // the operation was read only. Otherwise, we should have a real commit version and versionstamp.
+            let version = try getCommittedVersion()
+            if version >= 0 {
+                let versionstampResult: ResultKey = try await versionstampFuture.getAsync()
+                guard let versionstamp = versionstampResult.value else {
+                    // This _should_ never happen: if the committed version above is greater than zero, than
+                    // versionstamp should also be set on the transaction.
+                    throw FDBError(FDBErrorCode.commitUnknownResult)
+                }
+                return .mutated(version: version, versionstamp: versionstamp)
+            } else {
+                return .readOnly
+            }
+        } catch {
+            // We shouldn't get failures here as the error conditions should only be hit if there wasn't
+            // a successful commit. If we do fail, though, throw commit_unknown_result to signal that we
+            // may have actually committed.
+            throw FDBError(FDBErrorCode.commitUnknownResult)
+        }
     }
 
     public func cancel() {
         fdb_transaction_cancel(transaction.pointer)
-    }
-
-    public func getVersionstamp() async throws -> FDB.Bytes? {
-        let result: ResultKey = try await getFuture { fdb_transaction_get_versionstamp(transaction.pointer) }
-        return result.value
     }
 
     public func setReadVersion(_ version: FDB.Version) {
@@ -195,7 +223,9 @@ public final class FDBTransaction: TransactionProtocol, Destroyable {
         return result.value
     }
 
-    public func getCommittedVersion() throws -> FDB.Version {
+    /// The version at which this transaction committed, or -1 if it was read-only. Only valid after a
+    /// successful commit; ``commit()`` is the only caller, and it reports the result as a ``CommitVersion``.
+    private func getCommittedVersion() throws -> FDB.Version {
         var version: FDB.Version = 0
         let err = fdb_transaction_get_committed_version(transaction.pointer, &version)
         if err != 0 {

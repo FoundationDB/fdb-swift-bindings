@@ -75,6 +75,20 @@ enum Instruction {
 }
 
 
+/// A placeholder for a transaction's versionstamp, which is only known once that transaction commits.
+///
+/// `GET_VERSIONSTAMP` pushes one of these onto the stack, naming the transaction it is waiting on. The
+/// `COMMIT` of that transaction fills in every box that is waiting for it.
+final class VersionstampBox {
+    let transactionName: String
+    /// The versionstamp, once the transaction has committed (and was not read-only).
+    var value: FDB.Bytes?
+
+    init(transactionName: String) {
+        self.transactionName = transactionName
+    }
+}
+
 struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
 
     private let prefix: [UInt8]
@@ -82,6 +96,9 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
     private var database: DB
     private let verbose: Bool
     private var lastVersion: Int64 = 0
+    /// The version at which each named transaction last committed (-1 if it was read-only). Cleared when the
+    /// transaction is reset or replaced.
+    private var committedVersions: [String: FDB.Version] = [:]
 
     init(prefix: [UInt8], database: DB, verbose: Bool) {
         self.prefix = prefix
@@ -105,6 +122,9 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
             return StackEntry(item: Array(string.utf8), idx: ret.idx)
         case let int as Int64:
             return StackEntry(item: int, idx: ret.idx)
+        case let box as VersionstampBox:
+            // A box that was never filled belongs to a transaction that has not committed (or was read-only).
+            return StackEntry(item: box.value ?? Array("RESULT_NOT_PRESENT".utf8), idx: ret.idx)
         default:
             return ret
         }
@@ -146,7 +166,7 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
 
     // Helper method to log a batch of stack entries
     func logStackBatch(_ entries: [(stackIndex: Int, entry: StackEntry)], prefix: [UInt8]) async throws {
-        try await database.run { transaction in
+        try await database.withTransaction { transaction in
             for (stackIndex, entry) in entries {
                 // Create key: prefix + tuple(stackIndex, entry.idx)
                 let keyTuple = Tuple([Int64(stackIndex), Int64(entry.idx)])
@@ -180,7 +200,7 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
     }
 
     // Process a single instruction - subset of Go's processInst
-    mutating func processInstruction(_ transaction: some TransactionProtocol, _ idx: Int, op: String, args: ArraySlice<Any>) async throws {
+    mutating func processInstruction(_ transaction: some TransactionProtocol, named transactionName: String, _ idx: Int, op: String, args: ArraySlice<Any>) async throws {
         if verbose {
             print("\(idx). Instruction is \(op)")
             print("Stack: [\(stack.map { "\($0.item)" }.joined(separator: ", "))] (\(stack.count))")
@@ -293,7 +313,16 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
             }
 
         case "COMMIT":
-            _ = try await transaction.commit()
+            let commitVersion = try await transaction.commit()
+            committedVersions[transactionName] = commitVersion.version ?? -1
+            if let versionstamp = commitVersion.versionstamp {
+                // Fill in every versionstamp that was requested from this transaction before it committed.
+                for entry in stack {
+                    if let box = entry.item as? VersionstampBox, box.transactionName == transactionName, box.value == nil {
+                        box.value = versionstamp
+                    }
+                }
+            }
             store(idx, Array("COMMIT_RESULT".utf8))
 
         case "CANCEL":
@@ -339,11 +368,7 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
             var endKey = prefix
             endKey.append(0xFF)
 
-            var result: [(FDB.Bytes, FDB.Bytes)] = []
-            try await transaction.getRange(begin: prefix, end: endKey, limit: limit) {
-                result.append(($0, $1))
-                return true
-            }
+            let result = try await transaction.getRange(begin: prefix, end: endKey, limit: limit)
 
             pushRange(idx, result)
 
@@ -364,11 +389,7 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
             let beginSelector = FDB.KeySelector(key: beginKey, orEqual: beginOrEqual, offset: beginOffset)
             let endSelector = FDB.KeySelector(key: endKey, orEqual: endOrEqual, offset: endOffset)
 
-            var result: [(FDB.Bytes, FDB.Bytes)] = []
-            try await transaction.getRange(begin: beginSelector, end: endSelector, limit: limit) {
-                result.append(($0, $1))
-                return true
-            }
+            let result = try await transaction.getRange(begin: beginSelector, end: endSelector, limit: limit)
 
             pushRange(idx, result, prefixFilter: prefix)
 
@@ -431,7 +452,11 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
             transaction.setReadVersion(version)
 
         case "GET_COMMITTED_VERSION":
-            lastVersion = try transaction.getCommittedVersion()
+            guard let committedVersion = committedVersions[transactionName] else {
+                // The C API reports no_commit_version when the transaction has not committed.
+                throw FDBError(code: 2021)
+            }
+            lastVersion = committedVersion
             store(idx, Array("GOT_COMMITTED_VERSION".utf8))
 
         case "GET_APPROXIMATE_SIZE":
@@ -439,11 +464,9 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
             store(idx, Array("GOT_APPROXIMATE_SIZE".utf8))
 
         case "GET_VERSIONSTAMP":
-            if let versionstamp = try await transaction.getVersionstamp() {
-                store(idx, versionstamp)
-            } else {
-                store(idx, Array("RESULT_NOT_PRESENT".utf8))
-            }
+            // The versionstamp is not known until the transaction commits: leave a box on the stack that
+            // the commit will fill in.
+            store(idx, VersionstampBox(transactionName: transactionName))
 
         case "READ_CONFLICT_RANGE":
             let endKey = waitAndPop().item as! [UInt8]
@@ -650,7 +673,8 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
             case .newTransaction, .reset:
                 // Replace the current transaction with a new one.
                 // Reset has not yet been implemented
-                return try await database.withTransaction { newTr in
+                committedVersions[currentTrName] = nil
+                return try await database.withManualTransaction { newTr in
                     var newTrMap = transactionMap
                     newTrMap[currentTrName] = newTr
                     try await processInstructions(instructions: instructions, transactionName: currentTrName, transactionMap: newTrMap, fromIdx: idx + 1)
@@ -661,14 +685,14 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
                     currentTr = newTr
                     currentTrName = newName
                 } else {
-                    return try await database.withTransaction { newTr in
+                    return try await database.withManualTransaction { newTr in
                         var newTrMap = transactionMap
                         newTrMap[newName] = newTr
                         try await processInstructions(instructions: instructions, transactionName: newName, transactionMap: newTrMap, fromIdx: idx + 1)
                     }
                 }
             case let .other(op, args):
-                try await processInstruction(currentTr, idx, op: op, args: args)
+                try await processInstruction(currentTr, named: currentTrName, idx, op: op, args: args)
             }
         }
     }
@@ -676,7 +700,7 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
     // Main run function - equivalent to Go's Run()
     consuming func run() async throws {
         // Read instructions from database using the prefix, like Go version
-        let rawInstructions = try await database.withTransaction { transaction -> [(key: [UInt8], value: [UInt8])] in
+        let rawInstructions = try await database.withManualTransaction { transaction -> [(key: [UInt8], value: [UInt8])] in
             // Create range starting with our prefix
             let prefixTuple = Tuple(prefix)
             let beginKey = prefixTuple.encode()
@@ -699,7 +723,7 @@ struct StackMachine<DB: DatabaseProtocol>: ~Copyable {
             instructions.append(try Instruction.fromBytes(value))
         }
 
-        try await database.withTransaction { mainTransaction in
+        try await database.withManualTransaction { mainTransaction in
             try await processInstructions(instructions: instructions, transactionName: "MAIN", transactionMap: ["MAIN": mainTransaction], fromIdx: 0)
         }
 
